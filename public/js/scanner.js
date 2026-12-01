@@ -2,70 +2,66 @@
    SwiftPOS — Barcode Scanner (scanner.js)
 
    Strategy (in order of preference):
-   1. BarcodeDetector API  — Chrome 83+, Android WebView, Edge
-   2. ZXing-js (via CDN)  — Safari, iOS, Firefox, older Chrome
-   3. Manual text entry   — always available as fallback
+   1. Hardware scanner (USB / Bluetooth HID) — works anywhere
+   2. BarcodeDetector API  — Chrome 83+, Android WebView, Edge
+   3. ZXing-js (via CDN)  — Safari, iOS, Firefox, older Chrome
+   4. Manual text entry   — always available as fallback
 
-   Hardware scanners (USB/Bluetooth) are also supported:
-   they act as keyboards and type fast — we detect rapid
-   keystrokes and treat them as a barcode scan automatically.
+   Hardware scanners act as keyboards: they type the barcode very
+   fast and finish with Enter. We listen globally for that pattern,
+   so scans work with or without the camera overlay open, and
+   whether or not an input is focused.
 ══════════════════════════════════════════════════════════════ */
 
 // ── State ─────────────────────────────────────────────────────
 let scannerStream = null;   // active MediaStream
 let scannerActive = false;  // overlay is open
-let scannerTimer = null;   // polling interval
-let useFrontCam = false;  // camera facing mode
-let zxingReader = null;   // ZXing reader instance
-let useZxing = false;  // which engine to use
-let lastScannedCode = '';     // debounce duplicate scans
-let scanCooldown = false;  // 2s cooldown after success
+let scannerTimer = null;    // polling interval
+let useFrontCam = false;    // camera facing mode
+let zxingReader = null;     // ZXing reader instance
+let useZxing = false;       // which engine to use
+let lastScannedCode = '';   // debounce duplicate scans
+let scanCooldown = false;   // short cooldown after each scan
 
-// ── Hardware scanner detection ────────────────────────────────
-// Most USB/Bluetooth barcode scanners type characters very fast
-// (< 50ms between keystrokes) and end with Enter.
+// ── Hardware scanner detection (USB / Bluetooth HID) ──────────
+// Scanners send characters with tiny gaps between keystrokes and
+// end with Enter. Human typing is far slower than this.
 let hwBuffer = '';
 let hwLastKey = 0;
-const HW_THRESHOLD_MS = 60;   // faster than human typing
-const HW_MIN_LENGTH = 4;    // min barcode length
+const HW_THRESHOLD_MS = 100;  // max gap between scanner keystrokes
+// (Bluetooth can be slower than USB)
+const HW_MIN_LENGTH = 4;      // min barcode length
 
-document.getElementById('hwScanInput').addEventListener('keydown', hwKeyHandler);
+// Capture phase so we see every key, including the very first
+// character, regardless of which element has focus.
+document.addEventListener('keydown', e => {
+  if (e.ctrlKey || e.altKey || e.metaKey) return;
 
-function hwKeyHandler(e) {
   const now = Date.now();
-  const gap = now - hwLastKey;
+  if (now - hwLastKey > HW_THRESHOLD_MS) hwBuffer = '';  // too slow → human
   hwLastKey = now;
 
   if (e.key === 'Enter') {
     if (hwBuffer.length >= HW_MIN_LENGTH) {
+      e.preventDefault();
+
+      // If the scanner's characters landed in a focused input
+      // (e.g. the search box), remove them again.
+      const el = document.activeElement;
+      if (el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA') &&
+        typeof el.value === 'string' && el.value.endsWith(hwBuffer)) {
+        el.value = el.value.slice(0, -hwBuffer.length);
+        el.dispatchEvent(new Event('input', { bubbles: true }));
+      }
+
       handleScanResult(hwBuffer.trim());
     }
     hwBuffer = '';
     return;
   }
 
-  // If gap too large, this is not a scanner — reset buffer
-  if (gap > 500 && hwBuffer.length > 0) {
-    hwBuffer = '';
-  }
-
   if (e.key.length === 1) hwBuffer += e.key;
-}
-
-// Route any keydown on the page body to the hidden input
-// so hardware scanners work even when no input is focused
-document.addEventListener('keydown', e => {
-  // Ignore if user is typing in a real input/textarea
-  const tag = document.activeElement?.tagName;
-  if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
-  // Ignore modifier keys
-  if (e.ctrlKey || e.altKey || e.metaKey) return;
-  // Focus hidden input and replay the event
-  const hw = document.getElementById('hwScanInput');
-  hw.removeAttribute('readonly');
-  hw.focus();
-  hw.setAttribute('readonly', '');
-});
+}, true);
 
 // ── Open / Close ──────────────────────────────────────────────
 async function openScanner() {
@@ -215,6 +211,9 @@ function startZxing(video) {
 }
 
 // ── Handle a successfully decoded barcode ─────────────────────
+// Works for camera scans, hardware scans, and manual entry.
+// The cooldown is ALWAYS released after a delay, even when the
+// camera overlay is closed (needed for hardware scanners).
 async function handleScanResult(code) {
   if (scanCooldown) return;
   scanCooldown = true;
@@ -225,6 +224,20 @@ async function handleScanResult(code) {
 
   setStatus('Looking up: ' + code);
 
+  // Release the cooldown after `ms`; only touch the overlay UI if it is open
+  const release = (ms) => {
+    setTimeout(() => {
+      if (scannerActive) {
+        const overlay = document.getElementById('scannerOverlay');
+        overlay.classList.remove('found');
+        document.getElementById('scannerResult').classList.remove('show');
+        setStatus('Point camera at barcode');
+      }
+      scanCooldown = false;
+      lastScannedCode = '';
+    }, ms);
+  };
+
   try {
     const { item } = await API.get(`/api/items/sku/${encodeURIComponent(code)}`);
 
@@ -232,17 +245,11 @@ async function handleScanResult(code) {
     if (item.track_stock && parseFloat(item.stock_qty) <= 0) {
       showToast(`❌ ${item.name} is out of stock`, 'error');
       setStatus('Out of stock: ' + item.name);
-      setTimeout(() => {
-        if (scannerActive) {
-          setStatus('Point camera at barcode');
-          scanCooldown = false;
-          lastScannedCode = '';
-        }
-      }, 2000);
+      release(2000);
       return;
     }
 
-    // Show success flash in scanner
+    // Show success flash in scanner (visible only when overlay is open)
     const overlay = document.getElementById('scannerOverlay');
     overlay.classList.add('found');
     document.getElementById('srName').textContent = item.emoji + ' ' + item.name;
@@ -261,29 +268,17 @@ async function handleScanResult(code) {
 
     setStatus('✓ Added: ' + item.name);
 
-    // Auto-resume scanning after 1.5s
-    setTimeout(() => {
-      if (scannerActive) {
-        overlay.classList.remove('found');
-        document.getElementById('scannerResult').classList.remove('show');
-        setStatus('Point camera at barcode');
-        scanCooldown = false;
-        lastScannedCode = '';
-      }
-    }, 1500);
+    // Hardware scan with no overlay open → give feedback via toast
+    if (!scannerActive) showToast(`✓ Added: ${item.name}`);
+
+    release(1500);
 
   } catch (err) {
     // Item not found
     if (navigator.vibrate) navigator.vibrate([80, 60, 80]); // double buzz = not found
     setStatus('Not found: ' + code);
     showToast(`Barcode not found: ${code}`, 'error');
-    setTimeout(() => {
-      if (scannerActive) {
-        setStatus('Point camera at barcode');
-        scanCooldown = false;
-        lastScannedCode = '';
-      }
-    }, 2200);
+    release(2200);
   }
 }
 
