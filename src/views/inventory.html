@@ -392,9 +392,9 @@
           <input type="checkbox" id="lowOnly" onchange="filterInv()"> Low stock
         </label>
         <span style="font-size:12px;color:var(--t2);margin-left:auto;flex-shrink:0" id="invCount"></span>
-        <button class="btn btn-ghost" style="padding:6px 12px;font-size:12px;white-space:nowrap"
-          onclick="printLabels(window._filtered || [])" title="Print barcode labels for the items listed below">🏷️
-          Print labels</button>
+        <button class="btn btn-ghost" id="printAllBtn" style="padding:6px 12px;font-size:12px;white-space:nowrap"
+          onclick="printLabels(window._filtered || [])"
+          title="Prints one label per unit in stock for the items listed below">🏷️ Print labels</button>
       </div>
       <!-- Horizontally scrollable table wrapper -->
       <div class="tbl-scroll">
@@ -604,6 +604,9 @@
         return true;
       });
       window._filtered = f;
+      const lblTotal = f.reduce((n, it) => n + labelCount(it), 0);
+      const pb = document.getElementById('printAllBtn');
+      if (pb) { pb.textContent = `🏷️ Print ${lblTotal} label${lblTotal === 1 ? '' : 's'}`; pb.disabled = lblTotal === 0; }
       document.getElementById('invCount').textContent = `${f.length} of ${allItems.length} items`;
       document.getElementById('invBody').innerHTML = f.length
         ? f.map(it => `<tr>
@@ -616,7 +619,7 @@
         <td class="${it.track_stock && parseFloat(it.stock_qty) <= parseFloat(it.low_stock_alert) ? 'sl' : 'so'} mono">${it.track_stock ? it.stock_qty : '∞'}</td>
         <td><span class="badge ${it.is_active ? 'badge-ok' : 'badge-err'}">${it.is_active ? 'Active' : 'Hidden'}</span></td>
         <td><button class="btn btn-ghost" style="padding:4px 10px;font-size:11px" onclick="openEdit(${it.id})">Edit</button>
-          <button class="btn btn-ghost" style="padding:4px 10px;font-size:11px" onclick="printItemLabel(${it.id})" title="Print barcode label">🏷️</button></td>
+          ${labelCount(it) > 0 ? `<button class="btn btn-ghost" style="padding:4px 10px;font-size:11px" onclick="printItemLabel(${it.id})" title="Print barcode labels (${labelCount(it)} in stock)">🏷️</button>` : ''}</td>
       </tr>`).join('')
         : '<tr><td colspan="8"><div class="empty-state"><div class="ei">📦</div><h3>No items found</h3></div></td></tr>';
     }
@@ -650,20 +653,29 @@
     function printItemLabel(id) {
       const it = allItems.find(x => x.id === id);
       if (!it) return;
-      const n = parseInt(prompt(`How many labels for "${it.name}"?`, '1'), 10);
+      const n = parseInt(prompt(`How many labels for "${it.name}"? (in stock: ${it.track_stock ? it.stock_qty : '∞'})`, String(labelCount(it))), 10);
       if (!n || n < 1) return;
       printLabels([it], n);
     }
 
-    function printLabels(items, copies = 1) {
-      if (!items.length) { showToast('No items to print', 'error'); return; }
+    // One label per unit in stock. Out-of-stock items print nothing.
+    // Items that don't track stock have no count, so they get 1 label.
+    function labelCount(it) {
+      if (!it.track_stock) return 1;
+      return Math.max(0, Math.ceil(parseFloat(it.stock_qty) || 0));
+    }
+
+    // copies = null → use each item's stock count; a number → that many of each item
+    function printLabels(items, copies = null) {
       if (typeof JsBarcode === 'undefined') { showToast('Barcode library failed to load', 'error'); return; }
-      const total = items.length * copies;
+      const plan = items.map(it => ({ it, n: copies ?? labelCount(it) })).filter(p => p.n > 0);
+      if (!plan.length) { showToast('Nothing in stock to print', 'error'); return; }
+      const total = plan.reduce((sum, p) => sum + p.n, 0);
       if (total > 300 && !confirm(`Print ${total} labels? Tip: filter by category first.`)) return;
 
       const labels = [];
       let skipped = 0;
-      for (const it of items) {
+      for (const { it, n } of plan) {
         const code = String(it.barcode || '').trim();
         if (!code) { skipped++; continue; }
         const html = `<div class="label">
@@ -671,7 +683,7 @@
           ${barcodeSvg(code)}
           <div class="pr">${escH(fmt(it.price))}</div>
         </div>`;
-        for (let i = 0; i < copies; i++) labels.push(html);
+        for (let i = 0; i < n; i++) labels.push(html);
       }
 
       if (skipped) showToast(`${skipped} item(s) skipped — no barcode yet`, 'error');
