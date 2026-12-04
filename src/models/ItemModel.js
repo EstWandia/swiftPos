@@ -1,6 +1,15 @@
 const { query, queryOne, run } = require('../config/database');
 
-// ── private helper ─────────────────────────────────────────────────────
+// ── private helpers ────────────────────────────────────────────────────
+// Store-internal EAN-13: '200' (internal-use range) + 9-digit item id + check digit.
+// Numeric only, so scanners/keyboard layouts can't garble it, and unique per item id.
+function ean13ForId(id) {
+  const b12 = '200' + String(id).padStart(9, '0');
+  let sum = 0;
+  for (let i = 0; i < 12; i++) sum += Number(b12[i]) * (i % 2 === 0 ? 1 : 3);
+  return b12 + ((10 - (sum % 10)) % 10);
+}
+
 async function generateSku(business_id, category_id) {
   const cat = await queryOne(
     'SELECT name FROM categories WHERE id = ? AND business_id = ?',
@@ -87,6 +96,14 @@ const ItemModel = {
     );
 
     result.sku = sku; // attach so controller can return it to the client
+
+    // No barcode supplied → generate one from the new item id
+    let finalBarcode = barcode && String(barcode).trim() ? String(barcode).trim() : null;
+    if (!finalBarcode) {
+      finalBarcode = ean13ForId(result.insertId);
+      await run('UPDATE items SET barcode=? WHERE id=? AND business_id=?', [finalBarcode, result.insertId, business_id]);
+    }
+    result.barcode = finalBarcode;
     return result;
   },
   async update(id, business_id, data) {

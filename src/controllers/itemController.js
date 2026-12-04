@@ -36,7 +36,7 @@ const ItemController = {
   async createItem(req, res) {
     try {
       const result = await ItemModel.create(bid(req), req.body);
-      res.status(201).json({ success: true, id: result.insertId, sku: result.sku });
+      res.status(201).json({ success: true, id: result.insertId, sku: result.sku, barcode: result.barcode });
     } catch (e) { res.status(400).json({ error: e.message }); }
   },
 

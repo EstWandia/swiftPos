@@ -382,7 +382,7 @@
     <!-- ── ITEMS TAB ── -->
     <div id="panelItems">
       <div class="filters">
-        <input class="fi" id="invSearch" placeholder="Search name or SKU…" oninput="filterInv()"
+        <input class="fi" id="invSearch" placeholder="Search name, SKU or barcode…" oninput="filterInv()"
           style="flex:1;min-width:120px;max-width:260px">
         <select class="fi" id="invCat" onchange="filterInv()" style="flex:1;min-width:100px;max-width:180px">
           <option value="">All Categories</option>
@@ -392,6 +392,9 @@
           <input type="checkbox" id="lowOnly" onchange="filterInv()"> Low stock
         </label>
         <span style="font-size:12px;color:var(--t2);margin-left:auto;flex-shrink:0" id="invCount"></span>
+        <button class="btn btn-ghost" style="padding:6px 12px;font-size:12px;white-space:nowrap"
+          onclick="printLabels(window._filtered || [])" title="Print barcode labels for the items listed below">🏷️
+          Print labels</button>
       </div>
       <!-- Horizontally scrollable table wrapper -->
       <div class="tbl-scroll">
@@ -531,6 +534,7 @@
 
   <div id="toast"></div>
   <script src="/js/api.js"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/jsbarcode/3.11.6/JsBarcode.all.min.js"></script>
   <script>
     let allItems = [], allCats = [], editId = null, editCatId = null, addSubForCatId = null, currentTab = 'items';
 
@@ -596,22 +600,100 @@
       const f = allItems.filter(it => {
         if (cid && String(it.category_id) !== cid) return false;
         if (lo && it.track_stock && parseFloat(it.stock_qty) > parseFloat(it.low_stock_alert)) return false;
-        if (q && !it.name.toLowerCase().includes(q) && !it.sku.toLowerCase().includes(q)) return false;
+        if (q && !it.name.toLowerCase().includes(q) && !it.sku.toLowerCase().includes(q) && !(it.barcode || '').includes(q)) return false;
         return true;
       });
+      window._filtered = f;
       document.getElementById('invCount').textContent = `${f.length} of ${allItems.length} items`;
       document.getElementById('invBody').innerHTML = f.length
         ? f.map(it => `<tr>
-        <td><span style="font-size:17px">${it.emoji}</span> <strong>${it.name}</strong>${it.sold_by_half ? '<span class="badge" style="margin-left:6px;font-size:9px;padding:2px 6px" title="Sold in halves/fractions">½</span>' : ''}<div style="font-size:11px;color:var(--t3)">${it.description || ''}</div></td>
+        <td><span style="font-size:17px">${it.emoji}</span> <strong>${it.name}</strong>${it.sold_by_half ? '<span class="badge" style="margin-left:6px;font-size:9px;padding:2px 6px" title="Sold in halves/fractions">½</span>' : ''}<div style="font-size:11px;color:var(--t3)">${it.description || ''}</div>
+          <div class="mono" style="font-size:10px;color:var(--t3)">${it.barcode ? '▮ ' + it.barcode : '<span style="color:var(--err,#e55)">no barcode</span>'}</div></td>
        ${false ? `<td class="mono" style="color:var(--t2)">${it.sku}</td>` : ''}
         <td>${it.category_emoji || ''} ${it.category_name || ''}</td>
         <td class="mono">${fmt(it.price)}</td>
         <td class="mono" style="color:var(--t3)">${it.cost_price ? fmt(it.cost_price) : '—'}</td>
         <td class="${it.track_stock && parseFloat(it.stock_qty) <= parseFloat(it.low_stock_alert) ? 'sl' : 'so'} mono">${it.track_stock ? it.stock_qty : '∞'}</td>
         <td><span class="badge ${it.is_active ? 'badge-ok' : 'badge-err'}">${it.is_active ? 'Active' : 'Hidden'}</span></td>
-        <td><button class="btn btn-ghost" style="padding:4px 10px;font-size:11px" onclick="openEdit(${it.id})">Edit</button></td>
+        <td><button class="btn btn-ghost" style="padding:4px 10px;font-size:11px" onclick="openEdit(${it.id})">Edit</button>
+          <button class="btn btn-ghost" style="padding:4px 10px;font-size:11px" onclick="printItemLabel(${it.id})" title="Print barcode label">🏷️</button></td>
       </tr>`).join('')
         : '<tr><td colspan="8"><div class="empty-state"><div class="ei">📦</div><h3>No items found</h3></div></td></tr>';
+    }
+
+    /* ══ BARCODE LABELS ══
+       Barcode value = item.barcode only (SKU is not used on labels).
+       13-digit codes are drawn as EAN-13, anything else as Code 128. */
+    const LABEL_W_MM = 50;   // label width  — change to match your label stock
+    const LABEL_H_MM = 28;   // label height
+
+    function escH(s) { return String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;'); }
+
+    function barcodeSvg(value) {
+      const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+      const opts = {
+        width: 2, height: 60, displayValue: true, fontSize: 16,
+        marginTop: 0, marginBottom: 0, marginLeft: 12, marginRight: 12   // quiet zone so scanners read it
+      };
+      try {
+        JsBarcode(svg, value, { ...opts, format: /^\d{13}$/.test(value) ? 'EAN13' : 'CODE128' });
+      } catch (_) {   // 13 digits but bad check digit → Code 128 still encodes it exactly
+        svg.innerHTML = '';
+        JsBarcode(svg, value, { ...opts, format: 'CODE128' });
+      }
+      const w = parseFloat(svg.getAttribute('width')), h = parseFloat(svg.getAttribute('height'));
+      svg.setAttribute('viewBox', `0 0 ${w} ${h}`);
+      svg.removeAttribute('width'); svg.removeAttribute('height');
+      return svg.outerHTML;
+    }
+
+    function printItemLabel(id) {
+      const it = allItems.find(x => x.id === id);
+      if (!it) return;
+      const n = parseInt(prompt(`How many labels for "${it.name}"?`, '1'), 10);
+      if (!n || n < 1) return;
+      printLabels([it], n);
+    }
+
+    function printLabels(items, copies = 1) {
+      if (!items.length) { showToast('No items to print', 'error'); return; }
+      if (typeof JsBarcode === 'undefined') { showToast('Barcode library failed to load', 'error'); return; }
+      const total = items.length * copies;
+      if (total > 300 && !confirm(`Print ${total} labels? Tip: filter by category first.`)) return;
+
+      const labels = [];
+      let skipped = 0;
+      for (const it of items) {
+        const code = String(it.barcode || '').trim();
+        if (!code) { skipped++; continue; }
+        const html = `<div class="label">
+          <div class="nm">${escH(it.name)}</div>
+          ${barcodeSvg(code)}
+          <div class="pr">${escH(fmt(it.price))}</div>
+        </div>`;
+        for (let i = 0; i < copies; i++) labels.push(html);
+      }
+
+      if (skipped) showToast(`${skipped} item(s) skipped — no barcode yet`, 'error');
+      if (!labels.length) return;
+      const w = window.open('', '_blank');
+      if (!w) { showToast('Allow pop-ups to print labels', 'error'); return; }
+      w.document.write(`<!DOCTYPE html><html><head><meta charset="utf-8"><title>Barcode labels</title>
+        <style>
+          @page { margin: 5mm; }
+          body { margin: 0; font-family: Arial, sans-serif; }
+          .sheet { display: flex; flex-wrap: wrap; }
+          .label { width: ${LABEL_W_MM}mm; height: ${LABEL_H_MM}mm; box-sizing: border-box; padding: 1.5mm 2mm;
+                   border: 0.2mm dashed #bbb; display: flex; flex-direction: column; align-items: center;
+                   justify-content: space-between; overflow: hidden; page-break-inside: avoid; break-inside: avoid; }
+          .nm { font-size: 9pt; font-weight: bold; text-align: center; line-height: 1.1; max-height: 2.2em; overflow: hidden; width: 100%; }
+          .pr { font-size: 9pt; }
+          svg { width: 100%; height: auto; max-height: ${Math.round(LABEL_H_MM * 0.5)}mm; }
+          @media print { .label { border-color: transparent; } }
+        </style></head><body><div class="sheet">${labels.join('')}</div></body></html>`);
+      w.document.close();
+      w.focus();
+      setTimeout(() => w.print(), 400);
     }
 
     function openAdd() {
